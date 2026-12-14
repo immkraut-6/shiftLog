@@ -1,0 +1,67 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Everything lives under the owner's uid. Anything not matched below is denied.
+    match /users/{userId} {
+
+      function isOwner() {
+        return request.auth != null && request.auth.uid == userId;
+      }
+
+      function validRecord(d) {
+        return d.date is string && d.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+          && d.status in ['P', 'A']
+          && d.otMinutes is int && d.otMinutes >= 0 && d.otMinutes <= 960
+          && (d.status == 'P' || d.otMinutes == 0)
+          && d.note is string && d.note.size() <= 120
+          && d.createdAt is int && d.updatedAt is int
+          && (d.editedAt == null || d.editedAt is int);
+      }
+
+      function sameContent(a, b) {
+        return a.date == b.date && a.status == b.status
+          && a.otMinutes == b.otMinutes && a.note == b.note;
+      }
+
+      match /entries/{date} {
+        allow read: if isOwner();
+
+        allow create, update: if isOwner()
+          && validRecord(request.resource.data)
+          && request.resource.data.keys().hasOnly(
+               ['date', 'status', 'otMinutes', 'note', 'createdAt', 'updatedAt', 'editedAt'])
+          && request.resource.data.date == date;
+
+        // No hard delete: the same atomic write must put an identical copy in the bin.
+        allow delete: if isOwner()
+          && existsAfter(/databases/$(database)/documents/users/$(userId)/trash/$(date + '_' + string(resource.data.updatedAt)))
+          && sameContent(resource.data,
+               getAfter(/databases/$(database)/documents/users/$(userId)/trash/$(date + '_' + string(resource.data.updatedAt))).data);
+      }
+
+      match /trash/{trashId} {
+        allow read: if isOwner();
+
+        allow create: if isOwner()
+          && validRecord(request.resource.data)
+          && request.resource.data.keys().hasOnly(
+               ['date', 'status', 'otMinutes', 'note', 'createdAt', 'updatedAt', 'editedAt', 'deletedAt'])
+          && trashId == request.resource.data.date + '_' + string(request.resource.data.updatedAt)
+          && request.resource.data.deletedAt is int
+          // allow one day of device clock error
+          && request.resource.data.deletedAt <= request.time.toMillis() + 86400000;
+
+        allow update: if false;
+
+        // Permanently removable only after 7 days, or when being restored in the same write.
+        allow delete: if isOwner() && (
+          resource.data.deletedAt <= request.time.toMillis() - 7 * 86400000
+          || (existsAfter(/databases/$(database)/documents/users/$(userId)/entries/$(resource.data.date))
+              && sameContent(resource.data,
+                   getAfter(/databases/$(database)/documents/users/$(userId)/entries/$(resource.data.date)).data))
+        );
+      }
+    }
+  }
+}
